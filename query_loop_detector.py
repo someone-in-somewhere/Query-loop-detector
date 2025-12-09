@@ -25,6 +25,7 @@ class QueryEvent:
     query_text: Optional[str]
     slice_name: str
     stack_trace: Optional[List[str]]
+    thread_name: str = ""  # Name of the thread executing the query
     
     
 @dataclass
@@ -40,7 +41,8 @@ class QueryLoopPattern:
     last_timestamp: int
     stack_traces: List[List[str]]
     source_locations: List[str]
-    
+    thread_name: str = ""  # Name of the thread executing the query
+
     def to_dict(self):
         return asdict(self)
 
@@ -135,48 +137,44 @@ class PerfettoTraceParser:
     
     def get_database_queries(self) -> List[QueryEvent]:
         """Extract all database query events from trace"""
-        
-        # SQL query to get database-related slices
+
+        # SQL query to get execute-related slices
         sql = """
-        SELECT 
-            slice.id,
-            slice.ts as timestamp,
-            slice.dur as duration,
-            slice.name as slice_name,
-            thread.utid as thread_id,
-            process.upid as process_id,
-            slice.arg_set_id
-        FROM slice
-        JOIN thread_track ON slice.track_id = thread_track.id
-        JOIN thread USING(utid)
-        JOIN process USING(upid)
-        WHERE 
-            slice.name LIKE '%query%' OR
-            slice.name LIKE '%Query%' OR
-            slice.name LIKE '%SQL%' OR
-            slice.name LIKE '%sql%' OR
-            slice.name LIKE '%Database%' OR
-            slice.name LIKE '%Room%' OR
-            slice.name LIKE '%dao%' OR
-            slice.name LIKE '%Dao%'
-        ORDER BY timestamp ASC;
+        SELECT
+            s.ts,
+            s.dur / 1000.0 AS dur_us,
+            s.name,
+            t.name AS thread_name,
+            t.utid AS thread_id,
+            COALESCE(p.upid, 0) AS process_id
+        FROM slice s
+        JOIN thread_track tt ON s.track_id = tt.id
+        JOIN thread t ON tt.utid = t.utid
+        LEFT JOIN process p ON t.upid = p.upid
+        WHERE s.name LIKE '%execute%'
+        ORDER BY s.ts
+        LIMIT 200;
         """
-        
+
         results = self._execute_query(sql)
-        
+
         query_events = []
         for row in results:
+            # dur_us is in microseconds, convert to nanoseconds for consistency
+            duration_ns = int(float(row.get('dur_us', 0)) * 1000)
+
             event = QueryEvent(
-                timestamp=int(row.get('timestamp', 0)),
-                duration=int(row.get('duration', 0)),
+                timestamp=int(row.get('ts', 0)),
+                duration=duration_ns,
                 thread_id=int(row.get('thread_id', 0)),
                 process_id=int(row.get('process_id', 0)),
                 query_text=None,  # Will be extracted from args if available
-                slice_name=row.get('slice_name', ''),
-                stack_trace=None
+                slice_name=row.get('name', ''),
+                stack_trace=None,
+                thread_name=row.get('thread_name', '')
             )
             query_events.append(event)
-        
+
         return query_events
     
     def get_stack_trace(self, slice_id: int) -> Optional[List[str]]:
@@ -274,11 +272,11 @@ class QueryLoopDetector:
     def _create_pattern(self, events: List[QueryEvent]) -> QueryLoopPattern:
         """Create a QueryLoopPattern from consecutive events"""
         total_duration_ns = sum(e.duration for e in events)
-        
+
         # Extract unique stack traces
         stack_traces = []
         source_locations = set()
-        
+
         for event in events:
             if event.stack_trace:
                 stack_traces.append(event.stack_trace)
@@ -287,7 +285,7 @@ class QueryLoopDetector:
                     if '(' in frame and ')' in frame:
                         location = frame[frame.find('(')+1:frame.find(')')]
                         source_locations.add(location)
-        
+
         return QueryLoopPattern(
             query_pattern=self._normalize_query_name(events[0].slice_name),
             occurrences=len(events),
@@ -298,7 +296,8 @@ class QueryLoopDetector:
             first_timestamp=events[0].timestamp,
             last_timestamp=events[-1].timestamp,
             stack_traces=stack_traces[:5],  # Keep first 5 for reference
-            source_locations=sorted(source_locations)
+            source_locations=sorted(source_locations),
+            thread_name=events[0].thread_name
         )
 
 
@@ -325,7 +324,7 @@ class ReportGenerator:
             print(f"  Occurrences:      {pattern.occurrences} times")
             print(f"  Total Duration:   {pattern.total_duration_ms:.2f} ms")
             print(f"  Avg Duration:     {pattern.avg_duration_ms:.2f} ms")
-            print(f"  Thread ID:        {pattern.thread_id}")
+            print(f"  Thread:           {pattern.thread_name} (ID: {pattern.thread_id})")
             print(f"  Process ID:       {pattern.process_id}")
             
             time_span_ms = (pattern.last_timestamp - pattern.first_timestamp) / 1_000_000
