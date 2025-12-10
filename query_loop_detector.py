@@ -2,17 +2,18 @@
 """
 Query-in-Loop Detector for Perfetto Traces
 Analyzes Perfetto trace files to detect database query patterns in loops
+
+No external dependencies required - uses only Python standard library.
+Reads .trace files directly using sqlite3.
 """
 
 import sys
 import json
 import argparse
+import sqlite3
 from dataclasses import dataclass, asdict
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict, Optional
 from collections import defaultdict
-import subprocess
-import tempfile
-import os
 
 
 @dataclass
@@ -31,8 +32,8 @@ class QueryEvent:
     arg_set_id: Optional[int]  # arg_set_id
     thread_dur: Optional[int]  # thread_dur
     cat: Optional[str]         # cat
-    
-    
+
+
 @dataclass
 class QueryLoopPattern:
     """Represents a detected query-in-loop pattern"""
@@ -53,93 +54,38 @@ class QueryLoopPattern:
 
 
 class PerfettoTraceParser:
-    """Parse Perfetto trace files using trace_processor"""
-    
+    """Parse Perfetto trace files directly using sqlite3 (no external tools needed)"""
+
     def __init__(self, trace_file: str):
         self.trace_file = trace_file
-        self.trace_processor = None
-        
-    def _find_trace_processor(self) -> str:
-        """Find trace_processor_shell executable"""
-        # Try common locations
-        candidates = [
-            "trace_processor_shell",
-            "./trace_processor_shell",
-            "/usr/local/bin/trace_processor_shell",
-        ]
-        
-        for candidate in candidates:
+        self.connection = None
+
+    def _connect(self) -> sqlite3.Connection:
+        """Connect to the trace file as SQLite database"""
+        if self.connection is None:
             try:
-                subprocess.run([candidate, "--version"], 
-                             capture_output=True, check=True)
-                return candidate
-            except (subprocess.CalledProcessError, FileNotFoundError):
-                continue
-                
-        raise RuntimeError(
-            "trace_processor_shell not found. Please download from:\n"
-            "https://get.perfetto.dev/trace_processor"
-        )
-    
+                self.connection = sqlite3.connect(self.trace_file)
+                self.connection.row_factory = sqlite3.Row
+            except sqlite3.Error as e:
+                raise RuntimeError(
+                    f"Cannot open trace file as SQLite database: {e}\n"
+                    f"Make sure the file is a valid Perfetto trace in SQLite format."
+                )
+        return self.connection
+
     def _execute_query(self, sql_query: str) -> List[Dict]:
-        """Execute SQL query on trace using trace_processor"""
-        trace_processor = self._find_trace_processor()
-        
-        # Create temporary SQL file
-        with tempfile.NamedTemporaryFile(mode='w', suffix='.sql', 
-                                         delete=False) as f:
-            f.write(sql_query)
-            sql_file = f.name
-        
+        """Execute SQL query on trace file"""
+        conn = self._connect()
         try:
-            # Execute query and get JSON output
-            cmd = [
-                trace_processor,
-                self.trace_file,
-                "--run-metrics", sql_file,
-                "--json-output"
-            ]
-            
-            result = subprocess.run(cmd, capture_output=True, text=True)
-            
-            if result.returncode != 0:
-                # Try alternative method with direct query
-                cmd = [
-                    trace_processor,
-                    self.trace_file,
-                    "-q", sql_query
-                ]
-                result = subprocess.run(cmd, capture_output=True, text=True)
-                
-                if result.returncode != 0:
-                    raise RuntimeError(f"Query failed: {result.stderr}")
-                
-                # Parse CSV-like output
-                return self._parse_csv_output(result.stdout)
-            
-            return json.loads(result.stdout)
-            
-        finally:
-            os.unlink(sql_file)
-    
-    def _parse_csv_output(self, output: str) -> List[Dict]:
-        """Parse CSV-like output from trace_processor"""
-        lines = output.strip().split('\n')
-        if len(lines) < 2:
-            return []
-        
-        headers = [h.strip() for h in lines[0].split('|')]
-        results = []
-        
-        for line in lines[1:]:
-            if line.startswith('-'):  # Skip separator lines
-                continue
-            values = [v.strip() for v in line.split('|')]
-            if len(values) == len(headers):
-                results.append(dict(zip(headers, values)))
-        
-        return results
-    
+            cursor = conn.execute(sql_query)
+            columns = [description[0] for description in cursor.description]
+            results = []
+            for row in cursor.fetchall():
+                results.append(dict(zip(columns, row)))
+            return results
+        except sqlite3.Error as e:
+            raise RuntimeError(f"SQL query failed: {e}")
+
     def get_database_queries(self) -> List[QueryEvent]:
         """Extract all database query events from trace"""
 
@@ -172,35 +118,18 @@ class PerfettoTraceParser:
             query_events.append(event)
 
         return query_events
-    
-    def get_stack_trace(self, slice_id: int) -> Optional[List[str]]:
-        """Get stack trace for a specific slice"""
-        sql = f"""
-        SELECT 
-            spf.name,
-            spf.source_file,
-            spf.line_number
-        FROM stack_profile_callsite spc
-        JOIN stack_profile_frame spf ON spc.frame_id = spf.id
-        WHERE spc.id IN (
-            SELECT callsite_id 
-            FROM heap_profile_allocation 
-            WHERE ts = (SELECT ts FROM slice WHERE id = {slice_id})
-        )
-        ORDER BY spc.depth;
-        """
-        
-        try:
-            results = self._execute_query(sql)
-            stack = []
-            for row in results:
-                location = f"{row.get('name', 'unknown')}"
-                if row.get('source_file'):
-                    location += f" ({row['source_file']}:{row.get('line_number', '?')})"
-                stack.append(location)
-            return stack if stack else None
-        except:
-            return None
+
+    def get_table_info(self) -> List[str]:
+        """Get list of available tables in the trace file"""
+        sql = "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name;"
+        results = self._execute_query(sql)
+        return [row['name'] for row in results]
+
+    def close(self):
+        """Close the database connection"""
+        if self.connection:
+            self.connection.close()
+            self.connection = None
 
 
 class QueryLoopDetector:
@@ -292,15 +221,15 @@ class ReportGenerator:
         print("="*80 + "\n")
 
         if not patterns:
-            print("✓ No query-in-loop patterns detected!")
+            print("No query-in-loop patterns detected!")
             return
 
-        print(f"⚠️  Found {len(patterns)} potential query-in-loop pattern(s):\n")
+        print(f"Found {len(patterns)} potential query-in-loop pattern(s):\n")
 
         for i, pattern in enumerate(patterns, 1):
-            print(f"\n{'─'*80}")
+            print(f"\n{'-'*80}")
             print(f"Pattern #{i}: {pattern.query_pattern}")
-            print(f"{'─'*80}")
+            print(f"{'-'*80}")
             print(f"  Occurrences:      {pattern.occurrences} times")
             print(f"  Total Duration:   {pattern.total_duration_ms:.2f} ms")
             print(f"  Avg Duration:     {pattern.avg_duration_ms:.2f} ms")
@@ -320,7 +249,7 @@ class ReportGenerator:
         print("\n" + "="*80)
         print(f"Total performance impact: {sum(p.total_duration_ms for p in patterns):.2f} ms")
         print("="*80 + "\n")
-    
+
     @staticmethod
     def generate_json_report(patterns: List[QueryLoopPattern], output_file: str):
         """Generate JSON report file"""
@@ -331,20 +260,20 @@ class ReportGenerator:
             },
             "patterns": [p.to_dict() for p in patterns]
         }
-        
+
         with open(output_file, 'w') as f:
             json.dump(report, f, indent=2)
-        
-        print(f"✓ JSON report saved to: {output_file}")
+
+        print(f"JSON report saved to: {output_file}")
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Detect query-in-loop patterns from Perfetto trace files"
+        description="Detect query-in-loop patterns from Perfetto trace files (SQLite format)"
     )
     parser.add_argument(
         "trace_file",
-        help="Path to Perfetto .trace file"
+        help="Path to Perfetto .trace file (SQLite format)"
     )
     parser.add_argument(
         "--min-repetitions",
@@ -362,40 +291,60 @@ def main():
         "--json-output",
         help="Output JSON report to file"
     )
-    
+    parser.add_argument(
+        "--list-tables",
+        action="store_true",
+        help="List available tables in the trace file and exit"
+    )
+
     args = parser.parse_args()
-    
-    print(f"\n🔍 Analyzing trace file: {args.trace_file}")
-    print(f"   Min repetitions: {args.min_repetitions}")
-    print(f"   Max time gap: {args.max_time_gap} ms\n")
-    
+
+    print(f"\nAnalyzing trace file: {args.trace_file}")
+
+    trace_parser = None
     try:
         # Parse trace
-        print("📊 Parsing Perfetto trace...")
-        parser = PerfettoTraceParser(args.trace_file)
-        query_events = parser.get_database_queries()
-        print(f"   Found {len(query_events)} database query events")
-        
+        print("Parsing Perfetto trace (SQLite format)...")
+        trace_parser = PerfettoTraceParser(args.trace_file)
+
+        # If user wants to list tables
+        if args.list_tables:
+            tables = trace_parser.get_table_info()
+            print(f"\nAvailable tables in trace file:")
+            for table in tables:
+                print(f"  - {table}")
+            sys.exit(0)
+
+        print(f"Min repetitions: {args.min_repetitions}")
+        print(f"Max time gap: {args.max_time_gap} ms\n")
+
+        query_events = trace_parser.get_database_queries()
+        print(f"Found {len(query_events)} query events matching pattern '[P]%'")
+
         # Detect patterns
-        print("\n🔎 Detecting query-in-loop patterns...")
+        print("\nDetecting query-in-loop patterns...")
         detector = QueryLoopDetector(
             min_repetitions=args.min_repetitions,
             max_time_gap_ms=args.max_time_gap
         )
         patterns = detector.detect_patterns(query_events)
-        
+
         # Generate reports
         ReportGenerator.generate_console_report(patterns)
-        
+
         if args.json_output:
             ReportGenerator.generate_json_report(patterns, args.json_output)
-        
+
         # Exit code indicates if issues were found
         sys.exit(1 if patterns else 0)
-        
+
     except Exception as e:
-        print(f"\n❌ Error: {e}", file=sys.stderr)
+        print(f"\nError: {e}", file=sys.stderr)
         sys.exit(2)
+
+    finally:
+        if trace_parser:
+            trace_parser.close()
 
 
 if __name__ == "__main__":
