@@ -1,7 +1,7 @@
 # Query-in-Loop Detector Dependencies
 
 # Core dependency - Perfetto trace processor Python bindings
-perfetto>=47.0.0
+perfetto>=0.7.0
 
 # For development/testing:
 # pytest>=7.0.0
