@@ -17,15 +17,20 @@ import os
 
 @dataclass
 class QueryEvent:
-    """Represents a single database query event"""
-    timestamp: int  # nanoseconds
-    duration: int   # nanoseconds
-    thread_id: int
-    process_id: int
-    query_text: Optional[str]
-    slice_name: str
-    stack_trace: Optional[List[str]]
-    thread_name: str = ""  # Name of the thread executing the query
+    """Represents a single database query event from Perfetto trace"""
+    id: int                    # slice id
+    timestamp: int             # ts - nanoseconds
+    duration: int              # dur - nanoseconds
+    track_id: int              # track_id
+    name: str                  # slice name
+    category: Optional[str]    # category
+    depth: int                 # depth in call stack
+    stack_id: Optional[int]    # stack_id
+    parent_stack_id: Optional[int]  # parent_stack_id
+    parent_id: Optional[int]   # parent_id
+    arg_set_id: Optional[int]  # arg_set_id
+    thread_dur: Optional[int]  # thread_dur
+    cat: Optional[str]         # cat
     
     
 @dataclass
@@ -35,16 +40,16 @@ class QueryLoopPattern:
     occurrences: int
     total_duration_ms: float
     avg_duration_ms: float
-    thread_id: int
-    process_id: int
+    track_id: int              # track_id to identify the execution context
     first_timestamp: int
     last_timestamp: int
-    stack_traces: List[List[str]]
-    source_locations: List[str]
-    thread_name: str = ""  # Name of the thread executing the query
+    events: List[QueryEvent]   # List of all events in this pattern
 
     def to_dict(self):
-        return asdict(self)
+        result = asdict(self)
+        # Convert events to simpler format for JSON
+        result['events'] = [asdict(e) for e in self.events]
+        return result
 
 
 class PerfettoTraceParser:
@@ -138,40 +143,31 @@ class PerfettoTraceParser:
     def get_database_queries(self) -> List[QueryEvent]:
         """Extract all database query events from trace"""
 
-        # SQL query to get execute-related slices
+        # SQL query to get all events with name starting with [P]
         sql = """
-        SELECT
-            s.ts,
-            s.dur / 1000.0 AS dur_us,
-            s.name,
-            t.name AS thread_name,
-            t.utid AS thread_id,
-            COALESCE(p.upid, 0) AS process_id
-        FROM slice s
-        JOIN thread_track tt ON s.track_id = tt.id
-        JOIN thread t ON tt.utid = t.utid
-        LEFT JOIN process p ON t.upid = p.upid
-        WHERE s.name LIKE '%execute%'
-        ORDER BY s.ts
-        LIMIT 200;
+        SELECT * FROM slice
+        WHERE name LIKE '[P]%'
+        ORDER BY ts;
         """
 
         results = self._execute_query(sql)
 
         query_events = []
         for row in results:
-            # dur_us is in microseconds, convert to nanoseconds for consistency
-            duration_ns = int(float(row.get('dur_us', 0)) * 1000)
-
             event = QueryEvent(
+                id=int(row.get('id', 0)),
                 timestamp=int(row.get('ts', 0)),
-                duration=duration_ns,
-                thread_id=int(row.get('thread_id', 0)),
-                process_id=int(row.get('process_id', 0)),
-                query_text=None,  # Will be extracted from args if available
-                slice_name=row.get('name', ''),
-                stack_trace=None,
-                thread_name=row.get('thread_name', '')
+                duration=int(row.get('dur', 0)),
+                track_id=int(row.get('track_id', 0)),
+                name=row.get('name', ''),
+                category=row.get('category'),
+                depth=int(row.get('depth', 0)),
+                stack_id=int(row.get('stack_id')) if row.get('stack_id') else None,
+                parent_stack_id=int(row.get('parent_stack_id')) if row.get('parent_stack_id') else None,
+                parent_id=int(row.get('parent_id')) if row.get('parent_id') else None,
+                arg_set_id=int(row.get('arg_set_id')) if row.get('arg_set_id') else None,
+                thread_dur=int(row.get('thread_dur')) if row.get('thread_dur') else None,
+                cat=row.get('cat')
             )
             query_events.append(event)
 
@@ -209,56 +205,56 @@ class PerfettoTraceParser:
 
 class QueryLoopDetector:
     """Detect query-in-loop patterns from query events"""
-    
+
     def __init__(self, min_repetitions: int = 3, max_time_gap_ms: float = 100):
         self.min_repetitions = min_repetitions
         self.max_time_gap_ns = max_time_gap_ms * 1_000_000  # Convert to nanoseconds
-    
-    def _normalize_query_name(self, slice_name: str) -> str:
+
+    def _normalize_query_name(self, name: str) -> str:
         """Normalize query name for pattern matching"""
         # Remove method arguments, keep just the method name
-        name = slice_name.split('(')[0]
+        normalized = name.split('(')[0]
         # Remove package paths, keep just class and method
-        parts = name.split('.')
+        parts = normalized.split('.')
         if len(parts) > 2:
             return '.'.join(parts[-2:])
-        return name
-    
+        return normalized
+
     def detect_patterns(self, query_events: List[QueryEvent]) -> List[QueryLoopPattern]:
         """Detect repeating query patterns that indicate loops"""
-        
+
         if not query_events:
             return []
-        
+
         patterns = []
-        
-        # Group by thread to analyze each thread separately
-        by_thread = defaultdict(list)
+
+        # Group by track_id to analyze each execution context separately
+        by_track = defaultdict(list)
         for event in query_events:
-            by_thread[event.thread_id].append(event)
-        
-        for thread_id, events in by_thread.items():
+            by_track[event.track_id].append(event)
+
+        for track_id, events in by_track.items():
             # Sort by timestamp
             events.sort(key=lambda e: e.timestamp)
-            
+
             # Sliding window to find consecutive similar queries
             i = 0
             while i < len(events):
-                current_query = self._normalize_query_name(events[i].slice_name)
+                current_query = self._normalize_query_name(events[i].name)
                 consecutive = [events[i]]
-                
+
                 j = i + 1
                 while j < len(events):
-                    next_query = self._normalize_query_name(events[j].slice_name)
+                    next_query = self._normalize_query_name(events[j].name)
                     time_gap = events[j].timestamp - events[j-1].timestamp
-                    
+
                     # Check if same query pattern and within time gap
                     if next_query == current_query and time_gap < self.max_time_gap_ns:
                         consecutive.append(events[j])
                         j += 1
                     else:
                         break
-                
+
                 # If we found enough repetitions, it's likely a loop
                 if len(consecutive) >= self.min_repetitions:
                     pattern = self._create_pattern(consecutive)
@@ -266,57 +262,41 @@ class QueryLoopDetector:
                     i = j  # Skip past this pattern
                 else:
                     i += 1
-        
+
         return patterns
-    
+
     def _create_pattern(self, events: List[QueryEvent]) -> QueryLoopPattern:
         """Create a QueryLoopPattern from consecutive events"""
         total_duration_ns = sum(e.duration for e in events)
 
-        # Extract unique stack traces
-        stack_traces = []
-        source_locations = set()
-
-        for event in events:
-            if event.stack_trace:
-                stack_traces.append(event.stack_trace)
-                # Extract source file locations
-                for frame in event.stack_trace:
-                    if '(' in frame and ')' in frame:
-                        location = frame[frame.find('(')+1:frame.find(')')]
-                        source_locations.add(location)
-
         return QueryLoopPattern(
-            query_pattern=self._normalize_query_name(events[0].slice_name),
+            query_pattern=self._normalize_query_name(events[0].name),
             occurrences=len(events),
             total_duration_ms=total_duration_ns / 1_000_000,
             avg_duration_ms=(total_duration_ns / len(events)) / 1_000_000,
-            thread_id=events[0].thread_id,
-            process_id=events[0].process_id,
+            track_id=events[0].track_id,
             first_timestamp=events[0].timestamp,
             last_timestamp=events[-1].timestamp,
-            stack_traces=stack_traces[:5],  # Keep first 5 for reference
-            source_locations=sorted(source_locations),
-            thread_name=events[0].thread_name
+            events=events  # Store all events for detailed analysis
         )
 
 
 class ReportGenerator:
     """Generate reports from detected patterns"""
-    
+
     @staticmethod
     def generate_console_report(patterns: List[QueryLoopPattern]):
         """Print human-readable report to console"""
         print("\n" + "="*80)
         print("QUERY-IN-LOOP DETECTION REPORT")
         print("="*80 + "\n")
-        
+
         if not patterns:
             print("✓ No query-in-loop patterns detected!")
             return
-        
+
         print(f"⚠️  Found {len(patterns)} potential query-in-loop pattern(s):\n")
-        
+
         for i, pattern in enumerate(patterns, 1):
             print(f"\n{'─'*80}")
             print(f"Pattern #{i}: {pattern.query_pattern}")
@@ -324,22 +304,19 @@ class ReportGenerator:
             print(f"  Occurrences:      {pattern.occurrences} times")
             print(f"  Total Duration:   {pattern.total_duration_ms:.2f} ms")
             print(f"  Avg Duration:     {pattern.avg_duration_ms:.2f} ms")
-            print(f"  Thread:           {pattern.thread_name} (ID: {pattern.thread_id})")
-            print(f"  Process ID:       {pattern.process_id}")
-            
+            print(f"  Track ID:         {pattern.track_id}")
+
             time_span_ms = (pattern.last_timestamp - pattern.first_timestamp) / 1_000_000
             print(f"  Time Span:        {time_span_ms:.2f} ms")
-            
-            if pattern.source_locations:
-                print(f"\n  Source Locations:")
-                for loc in pattern.source_locations[:3]:  # Show top 3
-                    print(f"    • {loc}")
-            
-            if pattern.stack_traces and pattern.stack_traces[0]:
-                print(f"\n  Sample Stack Trace:")
-                for frame in pattern.stack_traces[0][:5]:  # Show top 5 frames
-                    print(f"    {frame}")
-        
+
+            # Show first few events as samples
+            if pattern.events:
+                print(f"\n  Sample Events (first 5):")
+                for j, event in enumerate(pattern.events[:5], 1):
+                    dur_ms = event.duration / 1_000_000
+                    print(f"    {j}. {event.name}")
+                    print(f"       Duration: {dur_ms:.3f} ms | Depth: {event.depth}")
+
         print("\n" + "="*80)
         print(f"Total performance impact: {sum(p.total_duration_ms for p in patterns):.2f} ms")
         print("="*80 + "\n")
