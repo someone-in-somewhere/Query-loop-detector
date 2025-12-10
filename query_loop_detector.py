@@ -8,11 +8,15 @@ import sys
 import json
 import argparse
 from dataclasses import dataclass, asdict
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict, Optional
 from collections import defaultdict
-import subprocess
-import tempfile
-import os
+
+try:
+    from perfetto.trace_processor import TraceProcessor
+except ImportError:
+    print("Error: perfetto library not found.")
+    print("Please install it with: pip install perfetto")
+    sys.exit(1)
 
 
 @dataclass
@@ -46,99 +50,30 @@ class QueryLoopPattern:
 
 
 class PerfettoTraceParser:
-    """Parse Perfetto trace files using trace_processor"""
-    
+    """Parse Perfetto trace files using perfetto Python library"""
+
     def __init__(self, trace_file: str):
         self.trace_file = trace_file
-        self.trace_processor = None
-        
-    def _find_trace_processor(self) -> str:
-        """Find trace_processor_shell executable"""
-        # Try common locations
-        candidates = [
-            "trace_processor_shell",
-            "./trace_processor_shell",
-            "/usr/local/bin/trace_processor_shell",
-        ]
-        
-        for candidate in candidates:
-            try:
-                subprocess.run([candidate, "--version"], 
-                             capture_output=True, check=True)
-                return candidate
-            except (subprocess.CalledProcessError, FileNotFoundError):
-                continue
-                
-        raise RuntimeError(
-            "trace_processor_shell not found. Please download from:\n"
-            "https://get.perfetto.dev/trace_processor"
-        )
-    
+        self._tp = None
+
+    @property
+    def tp(self) -> TraceProcessor:
+        """Lazy initialization of TraceProcessor"""
+        if self._tp is None:
+            self._tp = TraceProcessor(trace=self.trace_file)
+        return self._tp
+
     def _execute_query(self, sql_query: str) -> List[Dict]:
-        """Execute SQL query on trace using trace_processor"""
-        trace_processor = self._find_trace_processor()
-        
-        # Create temporary SQL file
-        with tempfile.NamedTemporaryFile(mode='w', suffix='.sql', 
-                                         delete=False) as f:
-            f.write(sql_query)
-            sql_file = f.name
-        
-        try:
-            # Execute query and get JSON output
-            cmd = [
-                trace_processor,
-                self.trace_file,
-                "--run-metrics", sql_file,
-                "--json-output"
-            ]
-            
-            result = subprocess.run(cmd, capture_output=True, text=True)
-            
-            if result.returncode != 0:
-                # Try alternative method with direct query
-                cmd = [
-                    trace_processor,
-                    self.trace_file,
-                    "-q", sql_query
-                ]
-                result = subprocess.run(cmd, capture_output=True, text=True)
-                
-                if result.returncode != 0:
-                    raise RuntimeError(f"Query failed: {result.stderr}")
-                
-                # Parse CSV-like output
-                return self._parse_csv_output(result.stdout)
-            
-            return json.loads(result.stdout)
-            
-        finally:
-            os.unlink(sql_file)
-    
-    def _parse_csv_output(self, output: str) -> List[Dict]:
-        """Parse CSV-like output from trace_processor"""
-        lines = output.strip().split('\n')
-        if len(lines) < 2:
-            return []
-        
-        headers = [h.strip() for h in lines[0].split('|')]
-        results = []
-        
-        for line in lines[1:]:
-            if line.startswith('-'):  # Skip separator lines
-                continue
-            values = [v.strip() for v in line.split('|')]
-            if len(values) == len(headers):
-                results.append(dict(zip(headers, values)))
-        
-        return results
-    
+        """Execute SQL query on trace using perfetto TraceProcessor"""
+        result = self.tp.query(sql_query)
+        return [dict(row._asdict()) for row in result]
+
     def get_database_queries(self) -> List[QueryEvent]:
         """Extract all database query events from trace"""
-        
+
         # SQL query to get database-related slices
         sql = """
-        SELECT 
+        SELECT
             slice.id,
             slice.ts as timestamp,
             slice.dur as duration,
@@ -150,7 +85,7 @@ class PerfettoTraceParser:
         JOIN thread_track ON slice.track_id = thread_track.id
         JOIN thread USING(utid)
         JOIN process USING(upid)
-        WHERE 
+        WHERE
             slice.name LIKE '%query%' OR
             slice.name LIKE '%Query%' OR
             slice.name LIKE '%SQL%' OR
@@ -161,41 +96,41 @@ class PerfettoTraceParser:
             slice.name LIKE '%Dao%'
         ORDER BY timestamp ASC;
         """
-        
+
         results = self._execute_query(sql)
-        
+
         query_events = []
         for row in results:
             event = QueryEvent(
-                timestamp=int(row.get('timestamp', 0)),
-                duration=int(row.get('duration', 0)),
-                thread_id=int(row.get('thread_id', 0)),
-                process_id=int(row.get('process_id', 0)),
+                timestamp=int(row.get('timestamp', 0) or 0),
+                duration=int(row.get('duration', 0) or 0),
+                thread_id=int(row.get('thread_id', 0) or 0),
+                process_id=int(row.get('process_id', 0) or 0),
                 query_text=None,  # Will be extracted from args if available
                 slice_name=row.get('slice_name', ''),
                 stack_trace=None
             )
             query_events.append(event)
-        
+
         return query_events
-    
+
     def get_stack_trace(self, slice_id: int) -> Optional[List[str]]:
         """Get stack trace for a specific slice"""
         sql = f"""
-        SELECT 
+        SELECT
             spf.name,
             spf.source_file,
             spf.line_number
         FROM stack_profile_callsite spc
         JOIN stack_profile_frame spf ON spc.frame_id = spf.id
         WHERE spc.id IN (
-            SELECT callsite_id 
-            FROM heap_profile_allocation 
+            SELECT callsite_id
+            FROM heap_profile_allocation
             WHERE ts = (SELECT ts FROM slice WHERE id = {slice_id})
         )
         ORDER BY spc.depth;
         """
-        
+
         try:
             results = self._execute_query(sql)
             stack = []
@@ -207,6 +142,12 @@ class PerfettoTraceParser:
             return stack if stack else None
         except:
             return None
+
+    def close(self):
+        """Close the trace processor"""
+        if self._tp is not None:
+            self._tp.close()
+            self._tp = None
 
 
 class QueryLoopDetector:
@@ -393,13 +334,14 @@ def main():
     print(f"   Min repetitions: {args.min_repetitions}")
     print(f"   Max time gap: {args.max_time_gap} ms\n")
     
+    trace_parser = None
     try:
         # Parse trace
         print("📊 Parsing Perfetto trace...")
-        parser = PerfettoTraceParser(args.trace_file)
-        query_events = parser.get_database_queries()
+        trace_parser = PerfettoTraceParser(args.trace_file)
+        query_events = trace_parser.get_database_queries()
         print(f"   Found {len(query_events)} database query events")
-        
+
         # Detect patterns
         print("\n🔎 Detecting query-in-loop patterns...")
         detector = QueryLoopDetector(
@@ -407,19 +349,22 @@ def main():
             max_time_gap_ms=args.max_time_gap
         )
         patterns = detector.detect_patterns(query_events)
-        
+
         # Generate reports
         ReportGenerator.generate_console_report(patterns)
-        
+
         if args.json_output:
             ReportGenerator.generate_json_report(patterns, args.json_output)
-        
+
         # Exit code indicates if issues were found
         sys.exit(1 if patterns else 0)
-        
+
     except Exception as e:
         print(f"\n❌ Error: {e}", file=sys.stderr)
         sys.exit(2)
+    finally:
+        if trace_parser is not None:
+            trace_parser.close()
 
 
 if __name__ == "__main__":

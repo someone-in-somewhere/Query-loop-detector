@@ -13,39 +13,30 @@ Tool phát hiện các pattern query-in-loop từ Perfetto trace files, giúp id
 
 ## 📋 Yêu cầu
 
-### 1. Python
+### Python
 - Python 3.7 trở lên
-- Không cần external dependencies (chỉ dùng standard library)
-
-### 2. Perfetto Trace Processor
-Download `trace_processor_shell`:
-
-```bash
-# Linux/macOS
-curl -LO https://get.perfetto.dev/trace_processor
-chmod +x trace_processor_shell
-
-# Hoặc tải từ: https://github.com/google/perfetto/releases
-```
-
-Đặt `trace_processor_shell` vào:
-- Cùng thư mục với tool
-- `/usr/local/bin/`
-- Hoặc thêm vào PATH
+- Thư viện `perfetto` (cài tự động qua pip)
 
 ## 🚀 Cài đặt
 
+### Cách 1: Chạy script tự động
+```bash
+git clone <repo-url>
+cd query-loop-detector
+./setup.sh
+```
+
+### Cách 2: Cài đặt thủ công
 ```bash
 # Clone hoặc download tool
 git clone <repo-url>
 cd query-loop-detector
 
+# Cài đặt dependencies
+pip install -r requirements.txt
+
 # Cấp quyền execute
 chmod +x query_loop_detector.py
-
-# Download trace_processor
-curl -LO https://get.perfetto.dev/trace_processor
-chmod +x trace_processor_shell
 ```
 
 ## 📖 Cách sử dụng
@@ -204,7 +195,7 @@ Pattern #1: ItemDao.getItemById
 ## 🔧 Cách hoạt động
 
 ### 1. Parse Trace File
-Tool sử dụng Perfetto Trace Processor để parse `.trace` file và extract các database-related events qua SQL queries.
+Tool sử dụng thư viện `perfetto` Python để parse `.trace` file và extract các database-related events qua SQL queries.
 
 ### 2. Pattern Detection
 Phân tích timeline của queries để tìm:
@@ -247,12 +238,10 @@ python query_loop_detector.py daily_trace.trace --json-output metrics/$(date +%Y
 
 ## 🐛 Troubleshooting
 
-### Error: "trace_processor_shell not found"
-**Solution:** Download và đặt `trace_processor_shell` vào PATH:
+### Error: "perfetto library not found"
+**Solution:** Cài đặt thư viện perfetto:
 ```bash
-curl -LO https://get.perfetto.dev/trace_processor
-chmod +x trace_processor_shell
-sudo mv trace_processor_shell /usr/local/bin/
+pip install perfetto
 ```
 
 ### Không detect được queries

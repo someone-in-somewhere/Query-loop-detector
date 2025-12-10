@@ -1,11 +1,7 @@
 # Query-in-Loop Detector Dependencies
 
-# No external Python dependencies required!
-# The tool uses only Python standard library
-
-# However, you need trace_processor_shell from Perfetto:
-# Download from: https://get.perfetto.dev/trace_processor
-# Or use: curl -LO https://get.perfetto.dev/trace_processor
+# Core dependency - Perfetto trace processor Python bindings
+perfetto>=47.0.0
 
 # For development/testing:
 # pytest>=7.0.0
